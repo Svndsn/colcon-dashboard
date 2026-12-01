@@ -559,9 +559,10 @@ def main():
     Handler.on_stop = lambda: [s.shutdown() for s in servers]
     for extra in servers[1:]:
         threading.Thread(target=extra.serve_forever, daemon=True).start()
-    if workspace:
-        registry.monitor(workspace)
     registry.base_url = server_url({"host": host, "port": port})
+    registry.restore_remote_workspaces()
+    if workspace:
+        registry.monitor(workspace, register_remote=True)
     if ((CONFIG.auto_prune_keep and CONFIG.auto_prune_keep >= 1) or CONFIG.notify_command
             or registry.notifying()):
         # the headless service must watch builds to auto-prune them, to

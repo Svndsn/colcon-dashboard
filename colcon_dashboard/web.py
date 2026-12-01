@@ -176,11 +176,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _monitor(self, q):
+    def _monitor(self, q, register_remote=False):
         ws = q.get("ws", [None])[0]
         if not ws:
             return None
-        return self.registry.monitor(ws, q.get("build", [None])[0])
+        return self.registry.monitor(ws, q.get("build", [None])[0],
+                                     register_remote=register_remote)
 
     def do_POST(self):
         if not self._trusted(post=True):
@@ -225,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/notify/test":
             return self._send(200, json.dumps({"ok": self.registry.test_notify()}))
         if path == "/api/register":
-            mon = self._monitor(q)
+            mon = self._monitor(q, register_remote=True)
             if mon is None:
                 return self._send(400, json.dumps({"error": "not a directory"}))
             return self._send(200, json.dumps(
@@ -331,7 +332,11 @@ class Handler(BaseHTTPRequestHandler):
         ws = q.get("ws", [None])[0]
         if not ws:
             return self._send(400, json.dumps({"error": "no workspace"}))
-        if parse_remote_workspace(ws):
+        try:
+            remote = parse_remote_workspace(ws)
+        except ValueError:
+            return self._send(400, json.dumps({"error": "bad workspace"}))
+        if remote:
             return self._send(400, json.dumps(
                 {"ok": False, "error": "remote workspaces are read-only"}))
         ws = os.path.realpath(os.path.expanduser(ws))

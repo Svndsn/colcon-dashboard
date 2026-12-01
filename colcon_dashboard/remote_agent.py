@@ -6,153 +6,102 @@ must use only the Python standard library and must not import the dashboard.
 
 import json
 import os
+import stat
+import struct
 import sys
 import time
 
 
 ROOT = None
 PREV_CPU = {}
-LOG_FILES = {"stdout_stderr.log", "stdout.log", "stderr.log",
-             "command.log", "streams.log"}
-PRUNE = {"build", "install", "log", "node_modules", "__pycache__"}
+READY = b"\nCOLCON_DASHBOARD_AGENT_1\n"
 
 
-def _inside(path):
-    path = os.path.realpath(path)
-    if ROOT is None or not (path == ROOT or path.startswith(ROOT + os.sep)):
+def _path(rel):
+    if (not isinstance(rel, str) or os.path.isabs(rel)
+            or ".." in rel.split(os.sep)):
+        raise ValueError("expected a relative path inside the workspace")
+    path = os.path.realpath(os.path.join(ROOT, rel))
+    if os.path.commonpath((ROOT, path)) != ROOT:
         raise ValueError("path escapes the workspace")
     return path
 
 
-def _path(rel):
-    if not isinstance(rel, str) or os.path.isabs(rel):
-        raise ValueError("expected a relative path")
-    return _inside(os.path.join(ROOT, rel))
-
-
 def _entry(rel):
     try:
-        path = _path(rel)
-        st = os.stat(path)
+        st = os.stat(_path(rel))
     except (OSError, ValueError):
+        return None
+    if not stat.S_ISREG(st.st_mode):
         return None
     return {"path": rel, "size": st.st_size, "mtime": st.st_mtime}
 
 
-def _run_names(log_base):
-    path = _path(log_base)
+def _is_dir(rel):
     try:
-        return sorted(n for n in os.listdir(path)
-                      if n.startswith(("build_", "test_"))
-                      and os.path.isdir(os.path.join(path, n)))
-    except OSError:
-        return []
+        return os.path.isdir(_path(rel))
+    except (OSError, ValueError):
+        return False
 
 
-def _latest(log_base, link):
-    path = os.path.join(_path(log_base), link)
-    if not os.path.isdir(path):
-        return None
-    return os.path.basename(os.path.realpath(path))
-
-
-def _run_manifest(log_base, names, all_files):
-    entries = []
-    added = set()
-    for name in names:
-        run = os.path.join(log_base, name)
-        root = _path(run)
-        for fixed in ("events.log", "logger_all.log"):
-            item = _entry(os.path.join(run, fixed))
-            if item:
-                item["content"] = True
-                entries.append(item)
-                added.add(item["path"])
-        for dirpath, _dirs, files in os.walk(root):
-            for filename in files:
-                if not all_files and filename not in LOG_FILES:
-                    continue
-                full = os.path.join(dirpath, filename)
-                rel = os.path.relpath(full, ROOT)
-                if rel in added:
-                    continue
-                item = _entry(rel)
-                if item:
-                    item["content"] = False
-                    entries.append(item)
-                    added.add(rel)
-    return entries
-
-
-def _package_manifest(base_paths):
-    entries = []
-    seen = set()
-    for base in base_paths or ["."]:
-        if not isinstance(base, str):
+def _list(rel, links):
+    directories, targets = [], {}
+    try:
+        root = _path(rel)
+        with os.scandir(root) as children:
+            directories = [child.name for child in children
+                           if child.is_dir(follow_symlinks=False)]
+    except (OSError, ValueError):
+        return {"directories": directories, "links": targets}
+    for link in links:
+        if os.path.basename(link) != link:
             continue
-        if os.path.isabs(base):
-            real = os.path.realpath(base)
-            if real == ROOT or real.startswith(ROOT + os.sep):
-                root = real
-            else:
-                # A path from a container mount can end in the same relative
-                # base path. Fall back to that tail, like the local scanner.
-                tail = base.lstrip(os.sep).split(os.sep)
-                root = ROOT
-                for i in range(len(tail)):
-                    candidate = os.path.join(ROOT, *tail[i:])
-                    if os.path.isdir(candidate):
-                        root = candidate
-                        break
-        else:
-            root = _inside(os.path.join(ROOT, base))
+        try:
+            target = _path(os.path.join(rel, link))
+            if os.path.dirname(target) == root and os.path.isdir(target):
+                targets[link] = os.path.basename(target)
+        except (OSError, ValueError):
+            pass
+    return {"directories": directories, "links": targets}
+
+
+def _walk(roots, paths, names, suffix, prune, ignore, stop, min_depth, max_depth):
+    entries = {}
+    for path in paths:
+        item = _entry(path)
+        if item:
+            entries[path] = item
+    for rel in roots:
+        try:
+            root = _path(rel)
+        except (OSError, ValueError):
+            continue
         if not os.path.isdir(root):
-            continue
-        for dirpath, dirs, files in os.walk(root):
-            rel = os.path.relpath(dirpath, ROOT)
-            depth = 0 if rel == "." else rel.count(os.sep) + 1
-            if depth > 14:
-                dirs[:] = []
-                continue
-            dirs[:] = [d for d in dirs
-                       if not d.startswith(".") and d not in PRUNE]
-            if "COLCON_IGNORE" in files:
-                dirs[:] = []
-                continue
-            if "package.xml" in files:
-                item = _entry(os.path.join(rel, "package.xml"))
-                if item and item["path"] not in seen:
-                    item["content"] = True
-                    entries.append(item)
-                    seen.add(item["path"])
-                dirs[:] = []
-    return entries
-
-
-def _test_manifest(build_base):
-    if not isinstance(build_base, str):
-        return []
-    if os.path.isabs(build_base):
-        real = os.path.realpath(build_base)
-        if not (real == ROOT or real.startswith(ROOT + os.sep)):
-            return []
-        root = real
-    else:
-        root = _path(build_base)
-    entries = []
-    if not os.path.isdir(root):
-        return entries
-    for dirpath, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in {"CMakeFiles", "cmake"}]
-        in_results = "test_results" in dirpath.split(os.sep)
-        for filename in files:
-            if filename == "pytest.xml" or (in_results and filename.endswith(".xml")):
-                rel = os.path.relpath(os.path.join(dirpath, filename), ROOT)
+            if os.path.basename(rel) in names:
                 item = _entry(rel)
                 if item:
-                    item["content"] = True
-                    entries.append(item)
-    return entries
+                    entries[rel] = item
+            continue
+        for directory, dirs, files in os.walk(root):
+            under_root = os.path.relpath(directory, root)
+            rel_dir = os.path.normpath(os.path.join(rel, under_root))
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            if (max_depth is not None and depth > max_depth) or ignore in files:
+                dirs.clear()
+                continue
+            dirs[:] = [d for d in dirs if d not in prune
+                       and not (ignore and d.startswith("."))]
+            if stop in files or depth == max_depth:
+                dirs.clear()
+            if depth < min_depth:
+                continue
+            for filename in files:
+                if filename in names or (suffix and filename.endswith(suffix)):
+                    path = os.path.normpath(os.path.join(rel_dir, filename))
+                    item = _entry(path)
+                    if item:
+                        entries[path] = item
+    return {"files": list(entries.values()), "time": time.time()}
 
 
 def _system():
@@ -209,30 +158,25 @@ def dispatch(request):
         return {"root": ROOT, "python": list(sys.version_info[:3])}, None
     if ROOT is None:
         raise ValueError("agent is not initialized")
-    if op == "manifest":
-        log_base = request.get("log_base", "log")
-        names = _run_names(log_base)
-        latest = [_latest(log_base, n) for n in ("latest_build", "latest_test")]
-        current = [n for n in latest if n in names]
-        if not current and names:
-            current = [names[-1]]
-        selected = names if request.get("history") else current
-        return {
-            "runs": names,
-            "latest_build": latest[0],
-            "latest_test": latest[1],
-            "files": _run_manifest(log_base, selected, request.get("history", False)),
-        }, None
-    if op == "packages":
-        return {"files": _package_manifest(request.get("base_paths"))}, None
-    if op == "tests":
-        return {"files": _test_manifest(request.get("build_base", "build"))}, None
+    if op == "list":
+        return _list(request["path"], request.get("links", [])), None
+    if op == "directories":
+        return [p for p in request["paths"] if _is_dir(p)], None
+    if op == "walk":
+        return _walk(request["roots"], request.get("paths", []),
+                     set(request.get("names", [])),
+                     request.get("suffix"), set(request.get("prune", [])),
+                     request.get("ignore"), request.get("stop"),
+                     request.get("min_depth", 0), request.get("max_depth")), None
     if op == "read":
         path = _path(request.get("path", ""))
         offset = max(0, int(request.get("offset", 0)))
         limit = min(max(0, int(request.get("limit", 512 * 1024))), 32 * 1024 * 1024)
         try:
-            size = os.path.getsize(path)
+            st = os.stat(path)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError("not a regular file")
+            size = st.st_size
             with open(path, "rb") as f:
                 f.seek(offset)
                 data = f.read(limit)
@@ -248,6 +192,8 @@ def dispatch(request):
 
 def main():
     inp, out = sys.stdin.buffer, sys.stdout.buffer
+    out.write(READY)
+    out.flush()
     while True:
         line = inp.readline()
         if not line:
@@ -264,10 +210,13 @@ def main():
             response = {"id": request_id, "ok": False,
                         "error": "%s: %s" % (type(exc).__name__, exc),
                         "data_length": 0}
-        out.write(json.dumps(response, separators=(",", ":")).encode() + b"\n")
+        header = json.dumps(response, separators=(",", ":")).encode()
+        out.write(struct.pack("!I", len(header)))
+        out.write(header)
         if data:
             out.write(data)
         out.flush()
 
 
-main()
+if __name__ == "__main__":
+    main()

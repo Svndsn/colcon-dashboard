@@ -17,7 +17,7 @@ description: >-
 | `--version` | | Print the version |
 | `--status` | | Print the build status of the workspace and exit |
 | `--list` | | List the known workspaces and their URLs |
-| `--prune` | | Delete all but the newest runs of each kind (build, test); unavailable for read-only remote workspaces |
+| `--prune` | | Delete all but the newest local runs of each kind (build, test) |
 | `--keep` | `3` | How many runs of each kind `--prune` keeps. Works only with `--prune` |
 | `--stop` | | Stop the server |
 | `--install-service` | | Install and start the systemd user service. It prints the Python that the service runs. It stops with a hint when systemd user services do not work, as in most containers |

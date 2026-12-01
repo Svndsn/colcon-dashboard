@@ -405,16 +405,18 @@ class BuildMonitor:
         self._outcome_mem.pop(build_dir, None)
         return None
 
-    def list_builds(self):
+    def _run_names(self):
         try:
-            names = sorted(
-                (d for d in os.listdir(self.log_base)
-                 if d.startswith(("build_", "test_"))),
-                key=lambda n: (parse_build_id_time(n) or 0, n),
-                reverse=True,
-            )
+            return os.listdir(self.log_base)
         except OSError:
-            names = []
+            return []
+
+    def list_builds(self, compute_missing=True):
+        names = sorted(
+            (d for d in self._run_names() if d.startswith(("build_", "test_"))),
+            key=lambda n: (parse_build_id_time(n) or 0, n),
+            reverse=True,
+        )
         now = time.time()
         cache = self._builds_cache  # other threads may null it mid-check
         if cache and now - cache[0] < 30 and cache[1] == names:
@@ -430,8 +432,7 @@ class BuildMonitor:
                 entry.update({k: v for k, v in info.items()
                               if k not in ("v", "pkg_durations", "pkg_warnings",
                                            "unfinished_names")})
-            elif not (name == self.build_id
-                      and getattr(self, "active_flag", False)):
+            elif compute_missing and not (name == self.build_id and self.active_flag):
                 pending.append(name)
             builds.append(entry)
         result = {"builds": builds,
@@ -464,12 +465,9 @@ class BuildMonitor:
         earlier runs, so that one --packages-select run or one quick
         incremental build does not become the reference."""
         kind = build_id.split("_", 1)[0] + "_"
-        try:
-            names = sorted((d for d in os.listdir(self.log_base)
-                            if d.startswith(kind) and d < build_id),
-                           reverse=True)
-        except OSError:
-            return None
+        names = sorted((d for d in self._run_names()
+                        if d.startswith(kind) and d < build_id),
+                       reverse=True)
         found = []
         for name in names[:8]:
             bdir = os.path.join(self.log_base, name)
@@ -591,6 +589,13 @@ class BuildMonitor:
 
     # -- main scan -----------------------------------------------------------
 
+    def _find_run_root(self, build_dir):
+        return find_run_root(os.path.join(build_dir, "logger_all.log"),
+                             self.workspace, self.namespace)
+
+    def _refresh_test_results(self, jobs):
+        pass
+
     def scan_once(self):
         build_dir = self.resolve_latest()
         if not build_dir:
@@ -628,8 +633,7 @@ class BuildMonitor:
         if ev.graph_dirty:
             self.reduce_graph()
         if self.run_root is None:
-            root = find_run_root(os.path.join(build_dir, "logger_all.log"),
-                                 self.workspace, self.namespace)
+            root = self._find_run_root(build_dir)
             # colcon logs where it searches before its first event
             if root is not None or ev.offset:
                 self.run_root = root or ""
@@ -657,6 +661,8 @@ class BuildMonitor:
         epoch0 = run_start_time(build_dir) or (ev.mtime() - ev.last_t)
 
         jobs = ev.jobs
+        if (self.namespace or {}).get("verb_name") == "test":
+            self._refresh_test_results(jobs)
         # The package table changes only with new events or when the build
         # stops: rebuild it then, not on every tick (it stats every log file).
         pkg_key = (build_id, ev.offset, bool(active))
